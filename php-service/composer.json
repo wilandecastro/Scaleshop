@@ -1,0 +1,17 @@
+{
+  "name": "scaleshop/discount-service",
+  "description": "ScaleShop Legacy PHP Discount Calculation Service",
+  "type": "project",
+  "require": {
+    "php": ">=8.2",
+    "ext-json": "*"
+  },
+  "autoload": {
+    "psr-4": {
+      "Scaleshop\\": "src/"
+    }
+  },
+  "config": {
+    "optimize-autoloader": true
+  }
+}

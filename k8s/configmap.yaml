@@ -1,0 +1,12 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: scaleshop-config
+  namespace: scaleshop
+data:
+  NODE_ENV: "production"
+  LOG_LEVEL: "info"
+  PHP_SERVICE_URL: "http://php-service:8080"
+  PHP_SERVICE_TIMEOUT_MS: "3000"
+  REDIS_URL: "redis://redis:6379"
+  PORT: "3000"

@@ -1,0 +1,34 @@
+# AWS Load Balancer Controller Ingress
+# Requires: kubectl apply -k "github.com/aws/eks-charts/stable/aws-load-balancer-controller//crds"
+apiVersion: networking.k8s.io/v1
+kind: Ingress
+metadata:
+  name: scaleshop-ingress
+  namespace: scaleshop
+  annotations:
+    kubernetes.io/ingress.class: alb
+    alb.ingress.kubernetes.io/scheme: internet-facing
+    alb.ingress.kubernetes.io/target-type: ip
+    alb.ingress.kubernetes.io/healthcheck-path: /health
+    alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}, {"HTTPS": 443}]'
+    alb.ingress.kubernetes.io/ssl-redirect: "443"
+    alb.ingress.kubernetes.io/certificate-arn: "arn:aws:acm:YOUR_REGION:YOUR_ACCOUNT_ID:certificate/YOUR_CERT_ID"
+spec:
+  rules:
+    - host: api.scaleshop.example.com
+      http:
+        paths:
+          - path: /api/products
+            pathType: Prefix
+            backend:
+              service:
+                name: node-api
+                port:
+                  number: 80
+          - path: /health
+            pathType: Exact
+            backend:
+              service:
+                name: node-api
+                port:
+                  number: 80

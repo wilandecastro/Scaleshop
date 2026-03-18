@@ -1,0 +1,169 @@
+{
+  "info": {
+    "name": "ScaleShop API",
+    "description": "Automated API tests for ScaleShop storefront backend",
+    "schema": "https://schema.getpostman.com/json/collection/v2.1.0/collection.json"
+  },
+  "variable": [
+    { "key": "baseUrl", "value": "http://localhost:3000", "type": "string" }
+  ],
+  "item": [
+    {
+      "name": "Health",
+      "item": [
+        {
+          "name": "Liveness check",
+          "request": { "method": "GET", "url": "{{baseUrl}}/health" },
+          "event": [{
+            "listen": "test",
+            "script": { "exec": [
+              "pm.test('Status 200', () => pm.response.to.have.status(200));",
+              "pm.test('Status ok', () => pm.expect(pm.response.json().status).to.eq('ok'));",
+              "pm.test('Response time < 500ms', () => pm.expect(pm.response.responseTime).to.be.below(500));"
+            ]}
+          }]
+        }
+      ]
+    },
+    {
+      "name": "Product Search",
+      "item": [
+        {
+          "name": "Search all products",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/products/search",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "products", "search"]
+            }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "exec": [
+              "pm.test('Status 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('Has items array', () => pm.expect(body.items).to.be.an('array'));",
+              "pm.test('Has pagination', () => pm.expect(body.pagination).to.be.an('object'));",
+              "pm.test('Items not empty', () => pm.expect(body.items.length).to.be.above(0));",
+              "pm.test('Response time < 1000ms', () => pm.expect(pm.response.responseTime).to.be.below(1000));"
+            ]}
+          }]
+        },
+        {
+          "name": "Search by keyword",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/products/search?query=keyboard",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "products", "search"],
+              "query": [{ "key": "query", "value": "keyboard" }]
+            }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "exec": [
+              "pm.test('Status 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('Returns keyboard results', () => {",
+              "  pm.expect(body.items.length).to.be.above(0);",
+              "  pm.expect(body.items[0].name.toLowerCase()).to.include('keyboard');",
+              "});"
+            ]}
+          }]
+        },
+        {
+          "name": "Filter by price range",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/products/search?minPrice=50&maxPrice=200",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "products", "search"],
+              "query": [
+                { "key": "minPrice", "value": "50" },
+                { "key": "maxPrice", "value": "200" }
+              ]
+            }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "exec": [
+              "pm.test('Status 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('All items within price range', () => {",
+              "  body.items.forEach(item => {",
+              "    pm.expect(item.price).to.be.at.least(50);",
+              "    pm.expect(item.price).to.be.at.most(200);",
+              "  });",
+              "});"
+            ]}
+          }]
+        },
+        {
+          "name": "No results for unknown query",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/products/search?query=xyznotfound999",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "products", "search"],
+              "query": [{ "key": "query", "value": "xyznotfound999" }]
+            }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "exec": [
+              "pm.test('Status 200', () => pm.response.to.have.status(200));",
+              "pm.test('Empty results', () => pm.expect(pm.response.json().items).to.be.empty);"
+            ]}
+          }]
+        }
+      ]
+    },
+    {
+      "name": "Product Detail",
+      "item": [
+        {
+          "name": "Get product by ID",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/products/1",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "products", "1"]
+            }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "exec": [
+              "pm.test('Status 200', () => pm.response.to.have.status(200));",
+              "const body = pm.response.json();",
+              "pm.test('Has pricing info', () => pm.expect(body.pricing).to.be.an('object'));",
+              "pm.test('Has discountedPrice', () => pm.expect(body.pricing.discountedPrice).to.be.a('number'));"
+            ]}
+          }]
+        },
+        {
+          "name": "404 for missing product",
+          "request": {
+            "method": "GET",
+            "url": {
+              "raw": "{{baseUrl}}/api/products/99999",
+              "host": ["{{baseUrl}}"],
+              "path": ["api", "products", "99999"]
+            }
+          },
+          "event": [{
+            "listen": "test",
+            "script": { "exec": [
+              "pm.test('Status 404', () => pm.response.to.have.status(404));",
+              "pm.test('Error message present', () => pm.expect(pm.response.json().error).to.be.a('string'));"
+            ]}
+          }]
+        }
+      ]
+    }
+  ]
+}
