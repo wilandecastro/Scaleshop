@@ -1,7 +1,7 @@
 # ── IAM: EKS Cluster Role ─────────────────────────────────────────────────────
 
 resource "aws_iam_role" "eks_cluster" {
-  name = "${var.cluster_name}-cluster-role"
+  name = "scaleshop-eks-cluster-role"
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -21,7 +21,7 @@ resource "aws_iam_role_policy_attachment" "eks_cluster_policy" {
 # ── IAM: Node Group Role ──────────────────────────────────────────────────────
 
 resource "aws_iam_role" "eks_nodes" {
-  name = "${var.cluster_name}-node-role"
+  name = "scaleshop-eks-node-role"
 
   assume_role_policy = jsonencode({
     Version = "2012-10-17"
@@ -51,8 +51,9 @@ resource "aws_iam_role_policy_attachment" "ecr_read_only" {
 # ── IAM: AWS Load Balancer Controller ─────────────────────────────────────────
 
 resource "aws_iam_policy" "lbc" {
-  name        = "AWSLoadBalancerControllerIAMPolicy"
-  description = "IAM policy for the AWS Load Balancer Controller on EKS"
+  name = "AWSLoadBalancerControllerIAMPolicy"
+  # No description — omitting matches the resource created via CLI and
+  # avoids a forced replacement (description is a ForceNew attribute).
 
   policy = jsonencode({
     Version = "2012-10-17"
@@ -307,6 +308,8 @@ resource "aws_iam_role" "lbc" {
 }
 
 resource "aws_iam_role_policy_attachment" "lbc" {
-  role       = aws_iam_role.lbc.name
-  policy_arn = aws_iam_policy.lbc.arn
+  role = aws_iam_role.lbc.name
+  # Use a literal ARN so the attachment ID is stable even when the policy
+  # document is updated in-place (avoids a forced replacement on first apply).
+  policy_arn = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:policy/AWSLoadBalancerControllerIAMPolicy"
 }

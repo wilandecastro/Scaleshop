@@ -29,12 +29,12 @@ output "ecr_registry_url" {
 
 output "ecr_node_api_url" {
   description = "Full ECR repository URL for the Node.js API"
-  value       = aws_ecr_repository.services["scaleshop/node-api"].repository_url
+  value       = aws_ecr_repository.services["node-api"].repository_url
 }
 
 output "ecr_php_service_url" {
   description = "Full ECR repository URL for the PHP service"
-  value       = aws_ecr_repository.services["scaleshop/php-service"].repository_url
+  value       = aws_ecr_repository.services["php-service"].repository_url
 }
 
 # ── IAM ───────────────────────────────────────────────────────────────────────

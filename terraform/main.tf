@@ -44,28 +44,29 @@ provider "aws" {
 
 provider "tls" {}
 
-# Helm and Kubernetes providers are configured after the EKS cluster
-# is created; they use the cluster endpoint + token auth.
+# Data sources for the Helm/Kubernetes provider configuration.
+# Using data sources (not resource references) allows 'terraform plan' to read
+# the live cluster even during imports, avoiding the chicken-and-egg issue where
+# the provider needs the endpoint before the resource is in state.
+# Fresh deploys: run 'terraform apply -target=aws_eks_cluster.main' first.
+data "aws_eks_cluster" "current" {
+  name = var.cluster_name
+}
+
+data "aws_eks_cluster_auth" "current" {
+  name = var.cluster_name
+}
+
 provider "helm" {
   kubernetes {
-    host                   = aws_eks_cluster.main.endpoint
-    cluster_ca_certificate = base64decode(aws_eks_cluster.main.certificate_authority[0].data)
-
-    exec {
-      api_version = "client.authentication.k8s.io/v1beta1"
-      command     = "aws"
-      args        = ["eks", "get-token", "--cluster-name", aws_eks_cluster.main.name, "--region", var.aws_region]
-    }
+    host                   = data.aws_eks_cluster.current.endpoint
+    cluster_ca_certificate = base64decode(data.aws_eks_cluster.current.certificate_authority[0].data)
+    token                  = data.aws_eks_cluster_auth.current.token
   }
 }
 
 provider "kubernetes" {
-  host                   = aws_eks_cluster.main.endpoint
-  cluster_ca_certificate = base64decode(aws_eks_cluster.main.certificate_authority[0].data)
-
-  exec {
-    api_version = "client.authentication.k8s.io/v1beta1"
-    command     = "aws"
-    args        = ["eks", "get-token", "--cluster-name", aws_eks_cluster.main.name, "--region", var.aws_region]
-  }
+  host                   = data.aws_eks_cluster.current.endpoint
+  cluster_ca_certificate = base64decode(data.aws_eks_cluster.current.certificate_authority[0].data)
+  token                  = data.aws_eks_cluster_auth.current.token
 }

@@ -1,13 +1,16 @@
 # ── ECR Repositories ─────────────────────────────────────────────────────────
 
 locals {
-  ecr_repos = ["scaleshop/node-api", "scaleshop/php-service"]
+  ecr_repos = {
+    node-api    = "scaleshop/node-api"
+    php-service = "scaleshop/php-service"
+  }
 }
 
 resource "aws_ecr_repository" "services" {
-  for_each = toset(local.ecr_repos)
+  for_each = local.ecr_repos
 
-  name                 = each.key
+  name                 = each.value
   image_tag_mutability = "MUTABLE"
 
   image_scanning_configuration {
@@ -21,8 +24,8 @@ resource "aws_ecr_repository" "services" {
 
 # Lifecycle policy: keep the last N tagged images and clean up untagged ones
 resource "aws_ecr_lifecycle_policy" "services" {
-  for_each   = aws_ecr_repository.services
-  repository = each.value.name
+  for_each   = local.ecr_repos
+  repository = each.value
 
   policy = jsonencode({
     rules = [
