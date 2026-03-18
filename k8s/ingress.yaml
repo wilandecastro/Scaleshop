@@ -10,6 +10,7 @@ metadata:
     alb.ingress.kubernetes.io/target-type: ip
     alb.ingress.kubernetes.io/healthcheck-path: /health
     alb.ingress.kubernetes.io/listen-ports: '[{"HTTP": 80}]'
+    alb.ingress.kubernetes.io/subnets: subnet-01ade99d5b253cd2f,subnet-049eed80ca85a7f01,subnet-0a554d404848253ec,subnet-08e36a6e1c7639e2e
 spec:
   rules:
     - http:
