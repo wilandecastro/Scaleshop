@@ -135,16 +135,16 @@ jobs:
           kubectl apply -f k8s/node-api/
           kubectl apply -f k8s/ingress.yaml
 
-      - name: Update Node API image in EKS
+      - name: Update images in EKS
+        env:
+          REGISTRY: ${{ secrets.AWS_ACCOUNT_ID }}.dkr.ecr.${{ env.AWS_REGION }}.amazonaws.com
+          TAG: ${{ github.sha }}
         run: |
           kubectl set image deployment/node-api \
-            node-api=${{ needs.build-and-push.outputs.node-image }} \
+            node-api=$REGISTRY/scaleshop/node-api:$TAG \
             -n scaleshop
-
-      - name: Update PHP service image in EKS
-        run: |
           kubectl set image deployment/php-service \
-            php-service=${{ needs.build-and-push.outputs.php-image }} \
+            php-service=$REGISTRY/scaleshop/php-service:$TAG \
             -n scaleshop
 
       - name: Wait for rollout

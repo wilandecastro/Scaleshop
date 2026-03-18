@@ -27,7 +27,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: node-api
-          image: YOUR_AWS_ACCOUNT_ID.dkr.ecr.YOUR_REGION.amazonaws.com/scaleshop/node-api:latest
+          image: 664161236446.dkr.ecr.us-east-1.amazonaws.com/scaleshop/node-api:latest
           ports:
             - containerPort: 3000
           envFrom:

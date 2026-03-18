@@ -24,7 +24,7 @@ spec:
       terminationGracePeriodSeconds: 30
       containers:
         - name: php-service
-          image: YOUR_AWS_ACCOUNT_ID.dkr.ecr.YOUR_REGION.amazonaws.com/scaleshop/php-service:latest
+          image: 664161236446.dkr.ecr.us-east-1.amazonaws.com/scaleshop/php-service:latest
           ports:
             - containerPort: 8080
           resources:
