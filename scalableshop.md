@@ -9,12 +9,13 @@ Complete guide for provisioning AWS infrastructure and deploying ScaleShop via G
 1. [Project Overview](#1-project-overview)
 2. [Architecture](#2-architecture)
 3. [Prerequisites](#3-prerequisites)
-4. [AWS Infrastructure Provisioning](#4-aws-infrastructure-provisioning)
-5. [GitHub Configuration](#5-github-configuration)
-6. [CI/CD Pipeline Overview](#6-cicd-pipeline-overview)
-7. [Troubleshooting & Errors Encountered](#7-troubleshooting--errors-encountered)
-8. [Deployed Resources Reference](#8-deployed-resources-reference)
-9. [Maintenance & Operations](#9-maintenance--operations)
+4. [AWS Infrastructure Provisioning (Manual CLI)](#4-aws-infrastructure-provisioning)
+5. [Terraform Infrastructure Provisioning (IaC)](#5-terraform-infrastructure-provisioning)
+6. [GitHub Configuration](#6-github-configuration)
+7. [CI/CD Pipeline Overview](#7-cicd-pipeline-overview)
+8. [Troubleshooting & Errors Encountered](#8-troubleshooting--errors-encountered) *(Errors 1–18)*
+9. [Deployed Resources Reference](#9-deployed-resources-reference)
+10. [Maintenance & Operations](#10-maintenance--operations)
 
 ---
 
@@ -72,12 +73,13 @@ Install all tools before starting. Verified versions used in this deployment:
 | AWS CLI | 2.27.49 | `brew install awscli` |
 | kubectl | ≥1.30 | `brew install kubectl` |
 | Helm | 3.x | `brew install helm` |
+| Terraform | ≥1.5.7 | `brew install terraform` (required for IaC provisioning) |
 | Python 3 | 3.13 | pre-installed on macOS |
 | pynacl (Python) | 1.6.2 | `pip3 install pynacl --no-deps --break-system-packages` |
 | git | any | pre-installed |
 | libsodium | any | `brew install libsodium` (required by pynacl) |
 
-> **Note:** `eksctl` is **not** required. All EKS provisioning is done via the AWS CLI directly.
+> **Note:** `eksctl` is **not** required. All EKS provisioning is done via the AWS CLI directly (Section 4) or via Terraform (Section 5).
 
 ### 3.2 AWS IAM Permissions
 
@@ -103,7 +105,9 @@ The AWS user/role used (`DevOpsAdmin` in this case) must have permissions to:
 
 ---
 
-## 4. AWS Infrastructure Provisioning
+## 4. AWS Infrastructure Provisioning (Manual CLI)
+
+> **Alternative:** Section 5 covers the same infrastructure managed as Terraform IaC. Use whichever approach fits your workflow. Both are documented here for reference.
 
 All steps performed sequentially. Commands shown use `us-east-1` and account `664161236446`.
 
@@ -350,7 +354,220 @@ done
 
 ---
 
-## 5. GitHub Configuration
+## 5. Terraform Infrastructure Provisioning
+
+The `terraform/` directory contains HCL that manages the entire AWS infrastructure as code. All 16 resources provisioned in Section 4 are covered.
+
+### 5.1 File Structure
+
+```
+terraform/
+├── main.tf        # Provider configuration (AWS, TLS, Helm, Kubernetes)
+├── variables.tf   # Input variables with defaults
+├── data.tf        # Data sources (VPC, subnets, caller identity, OIDC thumbprint)
+├── ecr.tf         # ECR repositories + lifecycle policies
+├── iam.tf         # IAM roles + policies for cluster, nodes, and LBC
+├── oidc.tf        # OIDC identity provider
+├── eks.tf         # EKS cluster + managed node group + subnet tags
+├── helm.tf        # Kubernetes service account + Helm release for LBC
+├── outputs.tf     # Cluster endpoint, ECR URLs, role ARNs, etc.
+├── imports.tf     # HCL import blocks for pre-existing resources
+└── .gitignore     # Excludes .terraform/, *.tfstate, tfplan
+```
+
+### 5.2 Key Design Decisions
+
+#### Provider chicken-and-egg: data sources, not resource references
+
+The `helm` and `kubernetes` providers need the cluster endpoint at plan time. Using `aws_eks_cluster.main.endpoint` (a resource reference) fails because the value is `(known after apply)` before the cluster is in state — the provider falls back to `localhost:80` and errors out.
+
+**Solution:** configure both providers using data sources that read the live cluster from AWS using the static cluster name variable:
+
+```hcl
+data "aws_eks_cluster" "current" {
+  name = var.cluster_name
+}
+data "aws_eks_cluster_auth" "current" {
+  name = var.cluster_name
+}
+provider "helm" {
+  kubernetes {
+    host                   = data.aws_eks_cluster.current.endpoint
+    cluster_ca_certificate = base64decode(data.aws_eks_cluster.current.certificate_authority[0].data)
+    token                  = data.aws_eks_cluster_auth.current.token
+  }
+}
+```
+
+This means `terraform plan` always reads the live cluster. For a **fresh deploy** (cluster doesn't exist yet) you must do a two-phase apply — see Section 5.4.
+
+#### `bootstrap_self_managed_addons = false`
+
+The AWS CLI creates EKS clusters with this attribute set to `false`. Terraform's default is `true`. It is a `ForceNew` attribute — any mismatch causes the plan to destroy and recreate the cluster. Pinned explicitly in `eks.tf`.
+
+#### `ignore_changes` on subnets and desired_size
+
+The VPC data source may return more subnets than were used when the cluster was originally created (e.g. `us-east-1f` was absent at creation time). EKS enforces that subnet AZs match exactly — adding a new subnet via Terraform is rejected by the API. Similarly, the Cluster Autoscaler modifies `desired_size` outside Terraform. Both are protected with `ignore_changes`:
+
+```hcl
+# eks.tf
+lifecycle {
+  ignore_changes = [vpc_config[0].subnet_ids]                            # cluster
+  ignore_changes = [scaling_config[0].desired_size, subnet_ids]          # node group
+}
+```
+
+#### IAM policy attachment uses literal ARN
+
+The LBC attachment's `policy_arn` references `aws_iam_policy.lbc.arn`. During a plan where the policy document changes (even in-place), the ARN becomes `(known after apply)`, which makes the attachment appear to be a forced replacement. Using a literal string prevents this:
+
+```hcl
+resource "aws_iam_role_policy_attachment" "lbc" {
+  role       = aws_iam_role.lbc.name
+  policy_arn = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:policy/AWSLoadBalancerControllerIAMPolicy"
+}
+```
+
+#### ECR `for_each` uses a map, not a set
+
+Using `toset(["scaleshop/node-api", ...])` as the `for_each` value caused import key resolution issues because slashes in the set key don't map cleanly to the resource address format `aws_ecr_repository.services["scaleshop/node-api"]`. A map avoids this:
+
+```hcl
+locals {
+  ecr_repos = {
+    node-api    = "scaleshop/node-api"
+    php-service = "scaleshop/php-service"
+  }
+}
+resource "aws_ecr_repository" "services" {
+  for_each = local.ecr_repos
+  name     = each.value
+  ...
+}
+```
+
+#### IAM policy has no `description` field
+
+`description` on `aws_iam_policy` is a `ForceNew` attribute. The CLI-created policy had no description. Omitting the field in HCL keeps the import clean and avoids a destroy/recreate.
+
+### 5.3 Importing Pre-existing Resources
+
+Because the infrastructure was first provisioned via the AWS CLI (Section 4), all resources must be imported into Terraform state rather than created fresh. The `imports.tf` file contains HCL import blocks for all 16 resources:
+
+```hcl
+# ECR
+import { to = aws_ecr_repository.services["node-api"];    id = "scaleshop/node-api" }
+import { to = aws_ecr_repository.services["php-service"]; id = "scaleshop/php-service" }
+
+# EKS
+import { to = aws_eks_cluster.main;    id = "scaleshop-cluster" }
+import { to = aws_eks_node_group.main; id = "scaleshop-cluster:scaleshop-nodes" }
+
+# IAM — cluster role
+import { to = aws_iam_role.eks_cluster;                       id = "scaleshop-eks-cluster-role" }
+import { to = aws_iam_role_policy_attachment.eks_cluster_policy;
+         id = "scaleshop-eks-cluster-role/arn:aws:iam::aws:policy/AmazonEKSClusterPolicy" }
+
+# IAM — node role + attachments
+import { to = aws_iam_role.eks_nodes; id = "scaleshop-eks-node-role" }
+import { to = aws_iam_role_policy_attachment.eks_worker_node_policy; ... }
+import { to = aws_iam_role_policy_attachment.eks_cni_policy; ... }
+import { to = aws_iam_role_policy_attachment.ecr_read_only; ... }
+
+# IAM — LBC
+import { to = aws_iam_policy.lbc; id = "arn:aws:iam::664161236446:policy/AWSLoadBalancerControllerIAMPolicy" }
+import { to = aws_iam_role.lbc;   id = "AmazonEKSLoadBalancerControllerRole" }
+import { to = aws_iam_role_policy_attachment.lbc; id = "AmazonEKSLoadBalancerControllerRole/arn:aws:iam::664161236446:policy/AWSLoadBalancerControllerIAMPolicy" }
+
+# OIDC
+import { to = aws_iam_openid_connect_provider.eks;
+         id = "arn:aws:iam::664161236446:oidc-provider/oidc.eks.us-east-1.amazonaws.com/id/E9E8561A6B6C08EF47306917D3E99734" }
+
+# Helm + K8s SA
+import { to = helm_release.aws_lbc;               id = "kube-system/aws-load-balancer-controller" }
+import { to = kubernetes_service_account.lbc;     id = "kube-system/aws-load-balancer-controller" }
+```
+
+Import blocks are idempotent — they are safe to leave in place after the first apply.
+
+### 5.4 Usage
+
+#### Existing cluster (standard workflow)
+
+```bash
+cd terraform
+
+# Initialize providers
+terraform init
+
+# Review what will change (reads live state from AWS)
+terraform plan
+
+# Apply — imports on first run, then idempotent
+terraform apply
+```
+
+Expected output after the initial import run:
+```
+16 imported, 2 added, 11 changed, 0 destroyed.
+```
+
+On subsequent runs (no config changes):
+```
+No changes. Your infrastructure matches the configuration.
+```
+
+#### Fresh deploy (cluster doesn't exist yet)
+
+Because the `helm` and `kubernetes` providers need the cluster endpoint at init time, you must apply in two phases:
+
+```bash
+# Phase 1: Create the EKS cluster (no helm/kubernetes resources yet)
+terraform apply -target=aws_eks_cluster.main
+
+# Phase 2: Apply everything else
+terraform apply
+```
+
+#### Variables
+
+All variables have defaults matching the production deployment. Override as needed:
+
+```bash
+terraform apply \
+  -var="cluster_name=my-cluster" \
+  -var="kubernetes_version=1.31" \
+  -var="node_instance_types=[\"t3.large\"]" \
+  -var="node_min_size=2" \
+  -var="node_max_size=8" \
+  -var="node_desired_size=3"
+```
+
+Or create a `terraform.tfvars` file:
+```hcl
+cluster_name         = "scaleshop-cluster"
+kubernetes_version   = "1.30"
+node_instance_types  = ["t3.medium"]
+node_min_size        = 2
+node_max_size        = 4
+node_desired_size    = 2
+aws_region           = "us-east-1"
+environment          = "production"
+```
+
+#### Outputs
+
+```bash
+terraform output cluster_endpoint
+terraform output ecr_node_api_url
+terraform output ecr_php_service_url
+terraform output lbc_role_arn
+terraform output kubeconfig_command
+```
+
+---
+
+## 6. GitHub Configuration
 
 ### 5.1 Required Secrets
 
@@ -430,7 +647,7 @@ curl -X PUT \
 
 ---
 
-## 6. CI/CD Pipeline Overview
+## 7. CI/CD Pipeline Overview
 
 File: `.github/workflows/ci-cd.yml`
 
@@ -490,7 +707,7 @@ The deploy job constructs the ECR image URI directly from secrets and `github.sh
 
 ---
 
-## 7. Troubleshooting & Errors Encountered
+## 8. Troubleshooting & Errors Encountered
 
 ### Error 1 — EKS cluster creation: `UnsupportedAvailabilityZoneException`
 
@@ -681,7 +898,342 @@ To add HTTPS later: issue an ACM certificate, add the cert ARN annotation, and r
 
 ---
 
-## 8. Deployed Resources Reference
+### Error 9 — Terraform: `RepositoryAlreadyExistsException` / `ResourceInUseException` / `EntityAlreadyExists`
+
+**Message (multiple errors on first `terraform apply`):**
+```
+Error: creating ECR Repository (scaleshop/node-api): RepositoryAlreadyExistsException
+Error: creating EKS Cluster (scaleshop-cluster): ResourceInUseException: Cluster already exists
+Error: creating IAM Policy (AWSLoadBalancerControllerIAMPolicy): EntityAlreadyExists
+```
+
+**Cause:** Infrastructure was already provisioned via the AWS CLI (Section 4). Terraform tried to create resources that already existed.
+
+**Fix:** Create `terraform/imports.tf` with HCL import blocks (Terraform ≥1.5 feature) for every pre-existing resource. Import blocks are declarative and idempotent — Terraform reads the live resource, reconciles it with the HCL config, and adopts it into state without recreating it.
+
+```hcl
+import {
+  to = aws_ecr_repository.services["node-api"]
+  id = "scaleshop/node-api"
+}
+import {
+  to = aws_eks_cluster.main
+  id = "scaleshop-cluster"
+}
+# ... (see terraform/imports.tf for all 16 blocks)
+```
+
+After adding the import blocks, re-run `terraform apply`. The plan will show `N to import` rather than `N to add`.
+
+---
+
+### Error 10 — Terraform: Wrong IAM role names created in state
+
+**Cause:** During an initial partial apply (before import blocks were added), Terraform created two IAM roles with generated names that didn't match the CLI-created roles:
+- Created: `scaleshop-cluster-cluster-role`, `scaleshop-cluster-node-role`
+- Expected: `scaleshop-eks-cluster-role`, `scaleshop-eks-node-role`
+
+This left orphan roles in AWS and the correct names were missing from state.
+
+**Fix (three steps):**
+
+1. Remove wrong entries from state:
+```bash
+terraform state rm aws_iam_role.eks_cluster
+terraform state rm aws_iam_role.eks_nodes
+```
+
+2. Delete the orphan roles from AWS:
+```bash
+aws iam delete-role --role-name scaleshop-cluster-cluster-role
+aws iam delete-role --role-name scaleshop-cluster-node-role
+```
+
+3. Ensure `iam.tf` uses the correct names matching the CLI-created roles:
+```hcl
+resource "aws_iam_role" "eks_cluster" {
+  name = "scaleshop-eks-cluster-role"
+  ...
+}
+resource "aws_iam_role" "eks_nodes" {
+  name = "scaleshop-eks-node-role"
+  ...
+}
+```
+
+4. Re-run `terraform apply` — import blocks will now adopt the correct roles.
+
+---
+
+### Error 11 — Terraform: ECR `for_each` key error with slash in set value
+
+**Message:**
+```
+Error: Invalid import id
+The import ID "scaleshop/node-api" does not match the resource address
+aws_ecr_repository.services["scaleshop/node-api"]
+```
+
+**Cause:** Using `toset(["scaleshop/node-api", "scaleshop/php-service"])` as the `for_each` value creates resource addresses with slashes in the key. The Terraform import resolution has issues mapping the import `id` to the resource address when the key contains slashes.
+
+**Fix:** Switch from `toset` to an explicit map so the keys are simple strings without slashes:
+
+```hcl
+locals {
+  ecr_repos = {
+    node-api    = "scaleshop/node-api"
+    php-service = "scaleshop/php-service"
+  }
+}
+resource "aws_ecr_repository" "services" {
+  for_each = local.ecr_repos
+  name     = each.value
+}
+```
+
+Import blocks use the simple key:
+```hcl
+import { to = aws_ecr_repository.services["node-api"];    id = "scaleshop/node-api" }
+import { to = aws_ecr_repository.services["php-service"]; id = "scaleshop/php-service" }
+```
+
+---
+
+### Error 12 — Terraform: `bootstrap_self_managed_addons` forces EKS cluster replacement
+
+**Message:**
+```
+# aws_eks_cluster.main must be replaced
+~ bootstrap_self_managed_addons = true -> false  # forces replacement
+```
+
+**Cause:** Terraform's `aws_eks_cluster` resource defaults `bootstrap_self_managed_addons` to `true`. The CLI-created cluster has it set to `false` (the AWS CLI default). This attribute is `ForceNew` — any change triggers a destroy + recreate of the entire cluster.
+
+**Fix:** Explicitly set `bootstrap_self_managed_addons = false` in `eks.tf` to match the CLI-created value:
+
+```hcl
+resource "aws_eks_cluster" "main" {
+  ...
+  bootstrap_self_managed_addons = false
+  ...
+}
+```
+
+---
+
+### Error 13 — Terraform: IAM policy `description` attribute forces replacement
+
+**Message:**
+```
+# aws_iam_policy.lbc must be replaced
++ description = "IAM policy for AWS Load Balancer Controller"  # forces replacement
+```
+
+**Cause:** The `description` field on `aws_iam_policy` is a `ForceNew` attribute. The policy was created via the AWS CLI without a description. Adding a `description` in the Terraform HCL caused a plan showing destroy + recreate.
+
+**Fix:** Remove the `description` field from the `aws_iam_policy` resource block entirely. Terraform will match the existing policy (no description) without forcing replacement.
+
+---
+
+### Error 14 — Terraform: Node group subnet drift (`us-east-1f`) triggers forced replacement
+
+**Message:**
+```
+# aws_eks_node_group.main must be replaced
+~ subnet_ids = [
+    + "subnet-0dd83e3d58a3bca34",  # us-east-1f — not in original group
+    ...
+  ]
+```
+
+**Cause:** The VPC `data "aws_subnets"` source returned 5 subnets including `subnet-0dd83e3d58a3bca34` (`us-east-1f`) which wasn't part of the original node group created by the CLI. Changing `subnet_ids` on a managed node group forces replacement.
+
+**Fix:** Add `ignore_changes` to prevent Terraform from acting on subnet drift for both the cluster and node group:
+
+```hcl
+resource "aws_eks_cluster" "main" {
+  ...
+  lifecycle {
+    ignore_changes = [vpc_config[0].subnet_ids]
+  }
+}
+resource "aws_eks_node_group" "main" {
+  ...
+  lifecycle {
+    ignore_changes = [scaling_config[0].desired_size, subnet_ids]
+  }
+}
+```
+
+Additionally, `sort()` the subnet IDs in the node group to keep the declared order deterministic:
+```hcl
+subnet_ids = sort(data.aws_subnets.eks_eligible.ids)
+```
+
+---
+
+### Error 15 — Terraform: LBC policy attachment forces replacement due to `(known after apply)` ARN
+
+**Message:**
+```
+# aws_iam_role_policy_attachment.lbc must be replaced
+~ policy_arn = "arn:aws:iam::664161236446:policy/AWSLoadBalancerControllerIAMPolicy"
+              -> (known after apply)
+```
+
+**Cause:** `policy_arn` was set to `aws_iam_policy.lbc.arn`. When the IAM policy document changes (even an in-place update), Terraform marks the policy ARN as `(known after apply)`. The attachment then shows a forced replacement because `policy_arn` on `aws_iam_role_policy_attachment` is `ForceNew`.
+
+**Fix:** Use a literal ARN string that interpolates only the account ID (which is always known):
+
+```hcl
+resource "aws_iam_role_policy_attachment" "lbc" {
+  role       = aws_iam_role.lbc.name
+  policy_arn = "arn:aws:iam::${data.aws_caller_identity.current.account_id}:policy/AWSLoadBalancerControllerIAMPolicy"
+}
+```
+
+---
+
+### Error 16 — Terraform: Kubernetes/Helm provider `connection refused` during plan
+
+**Message:**
+```
+Error: Get "http://localhost/api/v1/namespaces/kube-system/serviceaccounts/...":
+dial tcp [::1]:80: connect: connection refused
+```
+
+**Cause:** The `kubernetes` and `helm` providers were configured using a resource reference (`aws_eks_cluster.main.endpoint`). During `terraform plan`, the resource isn't in state yet, so the endpoint is `(known after apply)` and the provider falls back to `localhost:80`.
+
+**Fix:** Configure both providers using data sources instead of resource references. Data sources resolve at plan time by reading live state from AWS using the static cluster name:
+
+```hcl
+data "aws_eks_cluster" "current" {
+  name = var.cluster_name
+}
+data "aws_eks_cluster_auth" "current" {
+  name = var.cluster_name
+}
+provider "kubernetes" {
+  host                   = data.aws_eks_cluster.current.endpoint
+  cluster_ca_certificate = base64decode(data.aws_eks_cluster.current.certificate_authority[0].data)
+  token                  = data.aws_eks_cluster_auth.current.token
+}
+```
+
+> **Note:** For a brand-new cluster (not yet created), you must still use the two-phase apply pattern: `terraform apply -target=aws_eks_cluster.main` first, then `terraform apply` for everything else.
+
+---
+
+### Error 17 — Terraform: EKS cluster VPC subnet update rejected by AWS API
+
+**Message (during apply, not plan):**
+```
+Error: updating EKS Cluster (scaleshop-cluster): InvalidParameterException:
+The provided list of subnets does not match the list of existing subnets in the cluster.
+Subnets must belong to the exact set of AZs that were used at cluster creation.
+```
+
+**Cause:** Terraform attempted to update the cluster's VPC config to include `us-east-1f` (the new subnet returned by the data source). The EKS API rejects subnet changes that don't match the original AZ set exactly.
+
+**Fix:** Add `lifecycle { ignore_changes = [vpc_config[0].subnet_ids] }` to `aws_eks_cluster.main` (see Error 14). This prevents Terraform from computing any diff on the cluster's subnet list.
+
+---
+
+### Error 18 — Browser shows `HTTP ERROR 404` on the root URL
+
+**URL attempted:** `http://k8s-scalesho-scalesho-cad7f900af-1683282707.us-east-1.elb.amazonaws.com/`
+
+**Message:**
+```
+This page can't be found
+No webpage was found for the web address: http://...
+HTTP ERROR 404
+```
+
+**Cause:** The ALB ingress only defines two path rules — `/health` and `/api/products`. There is no rule for `/` (the root path). When a browser hits the root, the ALB has no matching backend to forward the request to, so it returns a 404. This is expected behavior — ScaleShop is a REST API backend, not a website with a homepage.
+
+**Fix:** There is nothing to fix. Use the correct API paths:
+
+```
+/health
+/api/products/:id
+/api/products/search?query=...
+/api/products/search?category=...
+```
+
+**Optional:** If you want `/` to return something useful (e.g. an API index), add a catch-all route to `node-api/src/app.js`:
+
+```js
+app.get('/', (req, res) => {
+  res.json({
+    service: 'scaleshop-api',
+    version: '1.0.0',
+    endpoints: ['/health', '/api/products/:id', '/api/products/search']
+  });
+});
+```
+
+Then add a `/` ingress path rule in `k8s/ingress.yaml` and push to `main`.
+
+---
+
+### Error 19 — `terraform destroy`: ECR `RepositoryNotEmptyException` + IAM `DeleteConflict`
+
+**Messages:**
+```
+Error: ECR Repository (scaleshop/node-api) not empty, consider using force_delete:
+RepositoryNotEmptyException: The repository cannot be deleted because it still contains images
+
+Error: ECR Repository (scaleshop/php-service) not empty, consider using force_delete:
+RepositoryNotEmptyException: ...
+
+Error: deleting IAM Policy (AWSLoadBalancerControllerIAMPolicy): DeleteConflict:
+Cannot delete a policy attached to entities.
+```
+
+**Cause:** Terraform's `aws_ecr_repository` resource by default refuses to delete a repository that still contains images. The IAM policy deletion fails with `DeleteConflict` when policy versions or attachments exist that Terraform's destroy order doesn't clear first.
+
+**Fix — ECR:** Add `force_delete = true` to the ECR resource so `terraform destroy` deletes the repo and all images inside it:
+
+```hcl
+resource "aws_ecr_repository" "services" {
+  for_each     = local.ecr_repos
+  name         = each.value
+  force_delete = true
+  ...
+}
+```
+
+**Fix — IAM Policy (manual fallback):** If the policy deletion still fails, manually delete all non-default policy versions then delete the policy:
+
+```bash
+POLICY_ARN="arn:aws:iam::664161236446:policy/AWSLoadBalancerControllerIAMPolicy"
+
+# List and delete non-default versions
+aws iam list-policy-versions --policy-arn $POLICY_ARN \
+  --query "Versions[?!IsDefaultVersion].VersionId" --output text
+
+# Delete non-default versions (repeat for each version ID)
+aws iam delete-policy-version --policy-arn $POLICY_ARN --version-id v2
+
+# Then delete the policy
+aws iam delete-policy --policy-arn $POLICY_ARN
+```
+
+**After fixing the 3 failed resources**, the full teardown is complete. Verify with:
+
+```bash
+aws eks list-clusters --region us-east-1
+aws ecr describe-repositories --region us-east-1 \
+  --query "repositories[?contains(repositoryName,'scaleshop')].repositoryName"
+aws iam get-role --role-name AmazonEKSLoadBalancerControllerRole 2>&1 | grep NoSuchEntity
+```
+
+All commands should return empty results / `NoSuchEntity`.
+
+---
+
+## 9. Deployed Resources Reference
 
 ### AWS Resources
 
@@ -724,7 +1276,32 @@ To add HTTPS later: issue an ACM certificate, add the cert ARN annotation, and r
 
 ---
 
-## 9. Maintenance & Operations
+## 10. Maintenance & Operations
+
+### Accessing the API
+
+ScaleShop is a pure REST API backend — there is no HTML frontend or homepage. The root path `/` returns a 404 by design because no ingress rule is defined for it. Use the following URLs directly:
+
+| URL | Description |
+|---|---|
+| `/health` | Service health check |
+| `/api/products/:id` | Single product with pricing |
+| `/api/products/search?query=` | Full-text search |
+| `/api/products/search?category=` | Filter by category |
+
+**Examples (paste directly into a browser):**
+
+```
+http://k8s-scalesho-scalesho-cad7f900af-1683282707.us-east-1.elb.amazonaws.com/health
+
+http://k8s-scalesho-scalesho-cad7f900af-1683282707.us-east-1.elb.amazonaws.com/api/products/1
+
+http://k8s-scalesho-scalesho-cad7f900af-1683282707.us-east-1.elb.amazonaws.com/api/products/search?category=electronics
+```
+
+> **Note:** The ALB only serves **HTTP (port 80)**. Typing the URL without `http://` may cause your browser to try HTTPS and fail. Always prefix with `http://`.
+
+---
 
 ### Check cluster health
 
@@ -786,6 +1363,21 @@ spec:
 4. Push to `main` — the pipeline will apply the updated ingress.
 
 ### Tear down (full cleanup)
+
+**Option A — Terraform destroy (recommended if using IaC):**
+
+```bash
+# First delete Kubernetes application resources (not managed by Terraform)
+kubectl delete namespace scaleshop
+
+# Destroy all Terraform-managed infrastructure
+cd terraform
+terraform destroy
+```
+
+> **Warning:** `terraform destroy` will delete the EKS cluster, all node groups, ECR repositories (and their images), IAM roles, and the OIDC provider. It cannot be undone. Confirm the plan before typing `yes`.
+
+**Option B — Manual CLI cleanup:**
 
 ```bash
 # Delete EKS resources
